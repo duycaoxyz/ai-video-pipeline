@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""photo-restore - repair old, damaged, grainy or faded photos on GPU-HOST's GPUs, from any fleet machine.
+
+    photo-restore OLD.jpg [MORE.jpg ...] [-o DIR] [--mask M.png] [--colour] [--faces 0.7] [--4k]
+
+One ComfyUI job per photo, all on ONE card, in this order:
+  1. scratches  LaMa (big-lama) fills the white areas of --mask (tears, dust, cracks, stains).
+                No automatic scratch detection: without --mask this step is skipped.
+  2. denoise    SCUNet real-photo (default), --denoise gan (sharper, can invent texture),
+                --denoise off. --deblur adds NAFNet GoPro for camera shake / motion blur.
+  3. faces      CodeFormer (default, --faces = fidelity 0..1: 1 keeps identity, 0 = most repair)
+                or --face-model gfpgan. --faces off skips it. RetinaFace finds the faces.
+  4. colour     --colour: DDColor (modelscope weights) colourises B&W / sepia. --colour artistic
+                uses the artistic weights (bolder). Off by default.
+  5. 4K         --4k: SeedVR2 3B fits the result inside 3840x2160 (same as image-upscale).
+Writes <name>-restored.png beside each input (or into -o DIR) and prints the path.
+
+PRIVATE BY DEFAULT. Old photos are family photos. Inputs are uploaded as prv_<random>, outputs
+saved under prv/, the ComfyUI history entry is deleted once the file is fetched, and GPU-HOST's
+comfy-remote-clean timer deletes the files within ~10 minutes (same scheme as QWEN_IMAGE_PRIVATE).
+Never open or describe a restored photo of the operator: likeness photos are judged on his GPUs only.
+
+Card (2026-10-17): B (comfyui-video :8190). Card C is the TOOLS card and runs ComfyUI (comfyui-c
+:8192) only in burst mode (`gpu ctl burst on`); when it answers, the shorter queue wins, B on a tie.
+Both carry SeedVR2 for --4k. Never card A: it is the LLM
+card (llama-server :8080). CT104_PHOTO_HOST (set by `gpu job restore -- ...`) pins one card.
+Models (all on the NAS models share, ComfyUI-native, GPU only): CodeFormer v0.1.0, GFPGAN 1.4,
+big-lama, SCUNet color real psnr/gan, NAFNet GoPro width64, DDColor modelscope/artistic.
+Nodes: facerestore_cf, comfyui-inpaint-nodes, ComfyUI-DDColor, core UpscaleModel (spandrel).
+
+Canonical copy: pve:/root/fleet-standard/video/bin/photo-restore. Deploy only from there.
+"""
+import argparse, json, os, sys, time, urllib.error, urllib.parse, urllib.request
+
+B, C = "192.0.2.10:8190", "192.0.2.10:8192"
+HOST = None
+
+
+def queue_len(h):
+    """Jobs running + pending on that ComfyUI, or None when it does not answer."""
+    try:
+        q = json.load(urllib.request.urlopen(f"http://{h}/queue", timeout=4))
+        return len(q.get("queue_running", [])) + len(q.get("queue_pending", []))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def pick_host():
+    if os.environ.get("CT104_PHOTO_HOST"):
+        return os.environ["CT104_PHOTO_HOST"]
+    up = [(n, i, h) for i, h in enumerate((B, C)) if (n := queue_len(h)) is not None]
+    if not up:
+        sys.exit("error: comfyui-video :8190 (card B) does not answer, and card C is in tools mode\n"
+                 "  (run `gpu ctl burst on` first to use it). Card A is the LLM card and is not used. `gpu health`.")
+    return min(up)[2]
+
+
+def api(path, data=None, timeout=30):
+    req = urllib.request.Request(f"http://{HOST}{path}", data=json.dumps(data).encode() if data else None,
+                                 headers={"Content-Type": "application/json"} if data else {})
+    return json.load(urllib.request.urlopen(req, timeout=timeout))
+
+
+def img_info(path):
+    """(w, h, grayscale) from the PNG/JPEG header, no PIL needed. grayscale = the FILE is
+    single-channel (JPEG 1 component, PNG colour type 0/4); a B&W scan saved as RGB needs --bw."""
+    with open(path, "rb") as f:
+        head = f.read(26)
+        if head[:8] == b"\x89PNG\r\n\x1a\n":
+            return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big"), head[25] in (0, 4)
+        if head[:2] == b"\xff\xd8":
+            f.seek(2)
+            while True:
+                marker, ln = f.read(2), int.from_bytes(f.read(2), "big")
+                if not marker:
+                    break
+                if marker[1] in (0xC0, 0xC1, 0xC2):
+                    d = f.read(6)
+                    return int.from_bytes(d[3:5], "big"), int.from_bytes(d[1:3], "big"), d[5] == 1
+                f.seek(ln - 2, 1)
+    sys.exit(f"error: {path}: only PNG and JPEG are supported (scan or export to one of those)")
+
+
+def img_size(path):
+    return img_info(path)[:2]
+
+
+def upload(path):
+    boundary = "----photorestore" + os.urandom(8).hex()
+    fname = "prv_" + os.urandom(12).hex() + os.path.splitext(path)[1].lower()
+    with open(path, "rb") as f:
+        payload = f.read()
+    body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; "
+            f"filename=\"{fname}\"\r\nContent-Type: application/octet-stream\r\n\r\n").encode() \
+        + payload + (f"\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"overwrite\"\r\n\r\n"
+                     f"true\r\n--{boundary}--\r\n").encode()
+    req = urllib.request.Request(f"http://{HOST}/upload/image", data=body,
+                                 headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    r = json.load(urllib.request.urlopen(req, timeout=300))
+    return f"{r['subfolder']}/{r['name']}" if r.get("subfolder") else r["name"]
+
+
+def fit(w, h, box=(3840, 2160)):
+    bw, bh = box
+    if (h > w) != (bh > bw):
+        bw, bh = bh, bw
+    s = min(bw / w, bh / h)
+    return int(w * s) // 2 * 2, int(h * s) // 2 * 2
+
+
+def graph(a, image, mask, w, h, seed, gray=False):
+    g, n = {}, [0]
+
+    def add(cls, **inputs):
+        n[0] += 1
+        g[str(n[0])] = {"class_type": cls, "inputs": inputs}
+        return str(n[0])
+
+    cur = [add("LoadImage", image=image), 0]
+    if mask:
+        m = add("LoadImageMask", image=mask, channel="red")
+        m = add("INPAINT_ExpandMask", mask=[m, 0], grow=a.mask_grow, blur=0, blur_type="gaussian")
+        lama = add("INPAINT_LoadInpaintModel", model_name="big-lama.pt")
+        # LamaInpaintFullRes (our node, photo_restore_nodes.py): INPAINT_InpaintWithModel squashes the
+        # whole photo to 256 px for LaMa, which left 8-16 px blocks in every filled area.
+        cur = [add("LamaInpaintFullRes", inpaint_model=[lama, 0], image=cur, mask=[m, 0], max_side=1024), 0]
+    if a.deblur:
+        nb = add("UpscaleModelLoader", model_name="NAFNet-GoPro-width64.pth")
+        cur = [add("ImageUpscaleWithModel", upscale_model=[nb, 0], image=cur), 0]
+    if a.denoise != "off":
+        dn = add("UpscaleModelLoader", model_name="scunet_color_real_gan.pth" if a.denoise == "gan"
+                 else "scunet_color_real_psnr.pth")
+        cur = [add("ImageUpscaleWithModel", upscale_model=[dn, 0], image=cur), 0]
+    if a.faces != "off":
+        fm = add("FaceRestoreModelLoader", model_name="GFPGANv1.4.pth" if a.face_model == "gfpgan"
+                 else "codeformer-v0.1.0.pth")
+        cur = [add("FaceRestoreCFWithModel", facerestore_model=[fm, 0], image=cur,
+                   facedetection="retinaface_resnet50", codeformer_fidelity=float(a.faces)), 0]
+    if (gray or a.bw) and not a.colour:
+        # CodeFormer/GFPGAN return faces in colour (tinted lips, eyes) even on a B&W photo; back to grey.
+        cur = [add("MaskToImage", mask=[add("ImageToMask", image=cur, channel="green"), 0]), 0]
+    if a.colour:
+        cur = [add("DDColor_Colorize", image=cur, model_input_size=512,
+                   checkpoint="ddcolor_artistic.pth" if a.colour == "artistic" else "ddcolor_modelscope.pth"), 0]
+    if a.k4:
+        W, H = fit(w, h)
+        rs = add("ResizeImageMaskNode", input=cur, resize_type="scale dimensions", **{
+            "resize_type.width": W, "resize_type.height": H, "resize_type.crop": "disabled"},
+            scale_method="lanczos")
+        pre = add("SeedVR2Preprocess", resized_images=[rs, 0])
+        vae = add("VAELoader", vae_name="seedvr2_ema_vae_fp16.safetensors")
+        unet = add("UNETLoader", unet_name="seedvr2_3b_fp16.safetensors", weight_dtype="default")
+        enc = add("VAEEncodeTiled", pixels=[pre, 0], vae=[vae, 0], tile_size=512, overlap=64,
+                  temporal_size=64, temporal_overlap=8)
+        ch = add("SeedVR2TemporalChunk", latent=[enc, 0], temporal_overlap=2, chunking_mode="auto")
+        cond = add("SeedVR2Conditioning", model=[unet, 0], vae_conditioning=[ch, 0])
+        ks = add("KSampler", model=[unet, 0], positive=[cond, 0], negative=[cond, 1], latent_image=[ch, 0],
+                 seed=seed, steps=1, cfg=1.0, sampler_name="euler", scheduler="simple", denoise=1.0)
+        mg = add("SeedVR2TemporalMerge", latents=[ks, 0], temporal_overlap=[ch, 1])
+        dec = add("VAEDecodeTiled", samples=[mg, 0], vae=[vae, 0], tile_size=512, overlap=64,
+                  temporal_size=64, temporal_overlap=8)
+        cur = [add("SeedVR2PostProcessing", images=[dec, 0], original_resized_images=[rs, 0],
+                   color_correction_method="wavelet"), 0]
+    add("SaveImage", images=cur, filename_prefix="prv/" + os.urandom(12).hex())
+    return g
+
+
+def main():
+    global HOST
+    ap = argparse.ArgumentParser(description="Restore old photos on GPU-HOST (scratches, grain, blur, faces, colour, 4K). Private by default.",
+                                 epilog="Example: photo-restore nana-1952.jpg --colour --4k")
+    ap.add_argument("images", nargs="+")
+    ap.add_argument("-o", "--outdir", help="write here instead of beside each input")
+    ap.add_argument("--mask", help="PNG/JPEG same size as the photo, WHITE where it is damaged (one photo only)")
+    ap.add_argument("--mask-grow", type=int, default=4, help="px to widen the mask (default 4)")
+    ap.add_argument("--denoise", choices=["psnr", "gan", "off"], default="psnr")
+    ap.add_argument("--deblur", action="store_true", help="NAFNet GoPro: camera shake / motion blur")
+    ap.add_argument("--faces", default="0.7", help="CodeFormer fidelity 0..1 (default 0.7), or off")
+    ap.add_argument("--face-model", choices=["codeformer", "gfpgan"], default="codeformer")
+    ap.add_argument("--colour", "--color", nargs="?", const="modelscope", choices=["modelscope", "artistic"],
+                    help="colourise B&W or sepia (DDColor); --colour artistic for bolder colour")
+    ap.add_argument("--bw", action="store_true", help="keep the result black-and-white (automatic for single-channel files)")
+    ap.add_argument("--4k", dest="k4", action="store_true", help="finish with SeedVR2 into 3840x2160")
+    ap.add_argument("--suffix", default="-restored")
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--timeout", type=int, default=1800, help="seconds to wait per photo")
+    a = ap.parse_args()
+    if a.faces != "off":
+        try:
+            if not 0 <= float(a.faces) <= 1:
+                raise ValueError
+        except ValueError:
+            sys.exit("error: --faces takes a number 0..1 or off")
+    if a.mask and len(a.images) != 1:
+        sys.exit("error: --mask works with one photo at a time")
+
+    HOST = pick_host()
+    failed = 0
+    for path in a.images:
+        if not os.path.isfile(path):
+            print(f"error: not found: {path}", file=sys.stderr)
+            failed += 1
+            continue
+        w, h, gray = img_info(path)
+        if a.mask and img_size(a.mask) != (w, h):
+            sys.exit(f"error: the mask is {img_size(a.mask)}, the photo is {(w, h)}; they must match")
+        base = os.path.splitext(os.path.basename(path))[0]
+        outdir = a.outdir or os.path.dirname(os.path.abspath(path))
+        os.makedirs(outdir, exist_ok=True)
+        dest = os.path.join(outdir, base + a.suffix + ".png")
+        t0 = time.time()
+        r = api("/prompt", {"prompt": graph(a, upload(path), upload(a.mask) if a.mask else None, w, h, a.seed, gray),
+                            "client_id": f"photo-restore-{os.getpid()}"})
+        if r.get("node_errors"):
+            sys.exit(f"error: ComfyUI rejected the job: {json.dumps(r['node_errors'])[:900]}")
+        pid = r["prompt_id"]
+        while True:
+            if time.time() - t0 > a.timeout:
+                sys.exit(f"error: timed out after {a.timeout}s; job {pid[:8]} may still be queued on {HOST}")
+            try:
+                entry = api(f"/history/{pid}", timeout=20).get(pid)
+            except Exception:  # noqa: BLE001
+                entry = None
+            if entry:
+                break
+            time.sleep(2)
+        st = entry.get("status", {})
+        try:
+            if st.get("status_str") == "error":
+                msg = json.dumps([m for m in st.get("messages", []) if m[0] == "execution_error"])[:900]
+                print(f"FAILED {path}: {msg}", file=sys.stderr)
+                failed += 1
+                continue
+            img = next(i for o in entry["outputs"].values() for i in o.get("images", []))
+            qs = urllib.parse.urlencode({"filename": img["filename"], "subfolder": img.get("subfolder", ""),
+                                         "type": img.get("type", "output")})
+            with urllib.request.urlopen(f"http://{HOST}/view?{qs}", timeout=300) as resp, open(dest, "wb") as f:
+                f.write(resp.read())
+        finally:
+            try:
+                api("/history", {"delete": [pid]})
+            except Exception:  # noqa: BLE001
+                pass
+        print(f"{dest}  ({os.path.getsize(dest) // 1024} KiB, {time.time() - t0:.0f}s)")
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+"""image-upscale - 4K upscale of stills with SeedVR2 on GPU-HOST, from any fleet machine.
+
+    image-upscale IMG.png [IMG2.png ...] [-o DIR] [--box 3840x2160] [--send]
+
+Fits each image inside --box (default UHD 3840x2160, aspect kept, portrait boxes swapped
+automatically) and restores detail with SeedVR2 3B through ComfyUI's HTTP API, the same way
+`qwen-image` renders. Writes <name>-4k.png beside the input (or into -o DIR) and prints the path.
+
+CARDS (2026-11-04, the operator: "put the upscaler on card B"). Upscales run on GPU-HOST's card B only
+(comfyui-video :8190); when it does not answer this stops with an error. No card is taken and the
+fleet LLM is never touched. Under a gpu-sched ticket (`gpu job image-upscale -- image-upscale ...`)
+CT104_VIDEO_HOST is used only when it names card B (:8190). Until 2026-11-04 (layout of 2026-10-17)
+the second ComfyUI (comfyui-c :8192, then card C in burst mode) was also a target, shorter queue first.
+--take and --shared-only are accepted for old callers and do nothing (the old card-A takeover,
+which stopped the fleet LLM, is gone).
+
+Measured 2026-09-29 on the old R9700 (32.6 GB), 1376x768 Qwen-Image 2.1 still -> 3840x2144:
+  * 42 s cold (model load included), in SHARED mode.
+  * Peak VRAM 31.9 of 32.6 GB, so it is tight.
+  * Real detail (windows, foliage, water) where Lanczos only blurs; colour and composition kept.
+  * Colour match is `wavelet`. NOT `lab`: in ComfyUI v0.37 it scrambles output above ~1080p.
+
+All files are queued at once, so a batch runs back to back on the GPU. ComfyUI's queue is serial
+and shared with every `qwen-image` caller, and during a `video-upscale` run (hours) jobs wait.
+
+PRIVATE MODE (2026-10-17): with CT104_PRIVATE=1 (or QWEN_IMAGE_PRIVATE=1) the upload is named
+prvl_<random>, the result is saved under prvl/<random>, and the ComfyUI history entry is deleted once
+the file is fetched. GPU-HOST's private_guard hides prv* jobs and files from the other callers, and
+comfy-remote-clean deletes prvl_* and prvl/ after 6 h (batches can queue for a while).
+
+Canonical copy: pve:/root/fleet-standard/video/bin/image-upscale. Deploy only from there.
+"""
+import argparse, json, math, os, shutil, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+
+HOST_B, HOST_C = "192.0.2.10:8190", "192.0.2.10:8192"
+PRIVATE = any(os.environ.get(k, "").strip().lower() in ("1", "true", "yes", "on")
+              for k in ("CT104_PRIVATE", "QWEN_IMAGE_PRIVATE"))
+
+
+def queue_len(h):
+    """Jobs running + pending on that ComfyUI, or None when it does not answer."""
+    try:
+        q = json.load(urllib.request.urlopen(f"http://{h}/queue", timeout=4))
+        return len(q.get("queue_running", [])) + len(q.get("queue_pending", []))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def pick_host():
+    """Card B (:8190) only (the operator, 2026-11-04: "put the upscaler on card B"). Card A (:8192, the Sapphire
+    since the two-card layout) is kept for MOSS images, so a gpu-sched ticket for another card is
+    ignored here too."""
+    env = os.environ.get("CT104_VIDEO_HOST", "")
+    if env and env.endswith(":8190"):
+        return env
+    if queue_len(HOST_B) is None:
+        sys.exit("error: comfyui-video :8190 (card B) does not answer. The upscaler runs on card B only. `gpu health`.")
+    return HOST_B
+
+
+HOST = pick_host()
+UNET = "seedvr2_3b_fp16.safetensors"
+VAE = "seedvr2_ema_vae_fp16.safetensors"
+
+
+def api(path, data=None, timeout=30):
+    req = urllib.request.Request(f"http://{HOST}{path}", data=json.dumps(data).encode() if data else None,
+                                 headers={"Content-Type": "application/json"} if data else {})
+    return json.load(urllib.request.urlopen(req, timeout=timeout))
+
+
+def png_size(path):
+    """(w, h) from the file header; PNG and JPEG, no PIL needed."""
+    with open(path, "rb") as f:
+        head = f.read(26)
+        if head[:8] == b"\x89PNG\r\n\x1a\n":
+            return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
+        if head[:2] == b"\xff\xd8":
+            f.seek(2)
+            while True:
+                marker, ln = f.read(2), int.from_bytes(f.read(2), "big")
+                if marker[1] in (0xC0, 0xC1, 0xC2):
+                    d = f.read(5)
+                    return int.from_bytes(d[3:5], "big"), int.from_bytes(d[1:3], "big")
+                f.seek(ln - 2, 1)
+    sys.exit(f"error: {path}: only PNG and JPEG are supported")
+
+
+def fit(w, h, box):
+    bw, bh = box
+    if (h > w) != (bh > bw):
+        bw, bh = bh, bw
+    s = min(bw / w, bh / h)
+    return int(w * s) // 2 * 2, int(h * s) // 2 * 2  # SeedVR2Preprocess pads to its own grid
+
+
+def upload(path):
+    boundary = "----imageupscale" + os.urandom(8).hex()
+    fname = f"iu_{os.urandom(4).hex()}_{os.path.basename(path)}"
+    if PRIVATE:
+        fname = "prvl_" + os.urandom(12).hex() + os.path.splitext(path)[1].lower()
+    with open(path, "rb") as f:
+        payload = f.read()
+    body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; "
+            f"filename=\"{fname}\"\r\nContent-Type: application/octet-stream\r\n\r\n").encode() \
+        + payload + f"\r\n--{boundary}--\r\n".encode()
+    req = urllib.request.Request(f"http://{HOST}/upload/image", data=body,
+                                 headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    r = json.load(urllib.request.urlopen(req, timeout=120))
+    return f"{r['subfolder']}/{r['name']}" if r.get("subfolder") else r["name"]
+
+
+def graph(image, W, H, prefix, seed, tile, overlap):
+    # The single-frame form of video-upscale's graph (ComfyUI v0.37 native SeedVR2 nodes).
+    return {
+        "1": {"class_type": "LoadImage", "inputs": {"image": image}},
+        "3": {"class_type": "ResizeImageMaskNode", "inputs": {
+            "input": ["1", 0], "resize_type": "scale dimensions", "resize_type.width": W,
+            "resize_type.height": H, "resize_type.crop": "disabled", "scale_method": "lanczos"}},
+        "4": {"class_type": "SeedVR2Preprocess", "inputs": {"resized_images": ["3", 0]}},
+        "5": {"class_type": "VAELoader", "inputs": {"vae_name": VAE}},
+        "6": {"class_type": "UNETLoader", "inputs": {"unet_name": UNET, "weight_dtype": "default"}},
+        "7": {"class_type": "VAEEncodeTiled", "inputs": {
+            "pixels": ["4", 0], "vae": ["5", 0], "tile_size": tile, "overlap": overlap,
+            "temporal_size": 64, "temporal_overlap": 8}},
+        "8": {"class_type": "SeedVR2TemporalChunk", "inputs": {
+            "latent": ["7", 0], "temporal_overlap": 2, "chunking_mode": "auto"}},
+        "9": {"class_type": "SeedVR2Conditioning", "inputs": {"model": ["6", 0], "vae_conditioning": ["8", 0]}},
+        "10": {"class_type": "KSampler", "inputs": {
+            "model": ["6", 0], "positive": ["9", 0], "negative": ["9", 1], "latent_image": ["8", 0],
+            "seed": seed, "steps": 1, "cfg": 1.0, "sampler_name": "euler", "scheduler": "simple",
+            "denoise": 1.0}},
+        "11": {"class_type": "SeedVR2TemporalMerge", "inputs": {"latents": ["10", 0], "temporal_overlap": ["8", 1]}},
+        "12": {"class_type": "VAEDecodeTiled", "inputs": {
+            "samples": ["11", 0], "vae": ["5", 0], "tile_size": tile, "overlap": overlap,
+            "temporal_size": 64, "temporal_overlap": 8}},
+        "13": {"class_type": "SeedVR2PostProcessing", "inputs": {
+            "images": ["12", 0], "original_resized_images": ["3", 0], "color_correction_method": "wavelet"}},
+        "14": {"class_type": "SaveImage", "inputs": {"images": ["13", 0], "filename_prefix": prefix}},
+    }
+
+
+def psnr(src, out):
+    """PSNR of the upscale against its source at 480 px wide, or None without PIL.
+    A correct SeedVR2 result sits near 30 dB; the lab-colour scramble scored 14-16."""
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    a, b = Image.open(src).convert("L"), Image.open(out).convert("L")
+    size = (480, max(1, round(480 * a.height / a.width)))
+    a, b = a.resize(size, Image.LANCZOS).tobytes(), b.resize(size, Image.LANCZOS).tobytes()
+    mse = sum((x - y) ** 2 for x, y in zip(a, b)) / len(a)
+    return 99.0 if mse == 0 else 10 * math.log10(255 ** 2 / mse)
+
+
+def hermes_bin():
+    for cand in ("hermes", "/usr/local/bin/hermes", "/root/.local/bin/hermes",
+                 "/usr/local/lib/hermes-agent/venv/bin/hermes"):
+        found = shutil.which(cand) if "/" not in cand else (cand if os.access(cand, os.X_OK) else None)
+        if found:
+            return found
+    return None
+
+
+def main():
+    ap = argparse.ArgumentParser(description="4K upscale of stills with SeedVR2 on GPU-HOST card B (comfyui-video :8190).",
+                                 epilog="About 40 s per image at 4K. Output: <name>-4k.png beside the input.")
+    ap.add_argument("images", nargs="+")
+    ap.add_argument("-o", "--outdir", help="write here instead of beside each input")
+    ap.add_argument("--box", default="3840x2160", help="fit inside WxH (default UHD 4K; portrait swaps)")
+    ap.add_argument("--suffix", default="-4k")
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--tile", type=int, default=512, help="VAE tile px; 256 if the card is short of memory")
+    ap.add_argument("--overlap", type=int, default=64)
+    ap.add_argument("--force", action="store_true", help="upscale even if the image already fills the box")
+    ap.add_argument("--send", action="store_true", help="push a <=1600px preview of each result to Telegram")
+    ap.add_argument("--timeout", type=int, default=3600, help="seconds to wait for the whole batch")
+    ap.add_argument("--take", action="store_true", help=argparse.SUPPRESS)  # no-op since 2026-10-17
+    ap.add_argument("--shared-only", action="store_true", help=argparse.SUPPRESS)  # no-op since 2026-10-17
+    a = ap.parse_args()
+    box = tuple(int(x) for x in a.box.lower().split("x"))
+
+    try:
+        q = api("/queue", timeout=8)
+    except Exception:
+        sys.exit(f"error: cannot reach ComfyUI on GPU-HOST at {HOST}. `gpu health` or, on GPU-HOST, `gpu-use status`.")
+    ahead = len(q.get("queue_running", [])) + len(q.get("queue_pending", []))
+    if ahead:
+        print(f"note: {ahead} job(s) already in GPU-HOST's ComfyUI queue; these run after them")
+
+    todo = []
+    for path in a.images:
+        if not os.path.isfile(path):
+            sys.exit(f"error: not found: {path}")
+        w, h = png_size(path)
+        W, H = fit(w, h, box)
+        base = os.path.splitext(os.path.basename(path))[0]
+        dest = os.path.join(a.outdir or os.path.dirname(os.path.abspath(path)), base + a.suffix + ".png")
+        if W <= w and H <= h and not a.force:
+            print(f"skip {path}: {w}x{h} already fills {a.box}")
+            continue
+        todo.append((path, dest, upload(path), base, w, h, W, H))
+    if not todo:
+        sys.exit(0)
+    if a.outdir:
+        os.makedirs(a.outdir, exist_ok=True)
+
+    print(f"card: {HOST}", flush=True)
+    failed, oom = run_batch(a, todo)
+    if oom:
+        print(f"{len(oom)} image(s) ran out of VRAM on {HOST}; retry with --tile 256", file=sys.stderr)
+    sys.exit(1 if failed or oom else 0)
+
+
+def run_batch(a, todo):
+    """Queue every image, wait for each. Returns (failures, the items that hit out-of-memory)."""
+    jobs = []
+    for item in todo:
+        path, dest, name, base, w, h, W, H = item
+        r = api("/prompt", {"prompt": graph(name, W, H, ("prvl/" + os.urandom(12).hex()) if PRIVATE else f"image-upscale/{base}", a.seed, a.tile, a.overlap),
+                            "client_id": f"image-upscale-{os.getpid()}"})
+        if r.get("node_errors"):
+            sys.exit(f"error: ComfyUI rejected {path}: {json.dumps(r['node_errors'])[:800]}")
+        jobs.append((item, r["prompt_id"]))
+        print(f"queued {r['prompt_id'][:8]}  {path}  {w}x{h} -> {W}x{H}")
+    sys.stdout.flush()
+
+    deadline, failed, oom = time.time() + a.timeout, 0, []
+    t0 = time.time()
+    for item, pid in jobs:
+        path, dest, name, base, w, h, W, H = item
+        while True:
+            if time.time() > deadline:
+                sys.exit(f"error: timed out; {pid[:8]} may still be queued, see http://{HOST}")
+            try:
+                entry = api(f"/history/{pid}", timeout=20).get(pid)
+            except Exception:
+                entry = None
+            if entry:
+                break
+            time.sleep(2)
+        st = entry.get("status", {})
+        if st.get("status_str") == "error":
+            msg = json.dumps([m for m in st.get("messages", []) if m[0] == "execution_error"])[:900]
+            if "out of memory" in msg.lower():
+                print(f"out of VRAM: {path}", file=sys.stderr)
+                oom.append(item)
+            else:
+                print(f"FAILED {path}: {msg}", file=sys.stderr)
+                failed += 1
+            continue
+        img = next(i for o in entry["outputs"].values() for i in o.get("images", []))
+        qs = urllib.parse.urlencode({"filename": img["filename"], "subfolder": img.get("subfolder", ""),
+                                     "type": img.get("type", "output")})
+        with urllib.request.urlopen(f"http://{HOST}/view?{qs}", timeout=300) as r, open(dest, "wb") as f:
+            f.write(r.read())
+        if PRIVATE:
+            try:
+                urllib.request.urlopen(urllib.request.Request(  # answers 200 with an empty body
+                    f"http://{HOST}/history", data=json.dumps({"delete": [pid]}).encode(),
+                    headers={"Content-Type": "application/json"}), timeout=20).read()
+            except Exception as e:  # noqa: BLE001
+                print(f"warning: could not delete the ComfyUI history entry: {e}", file=sys.stderr)
+        score = psnr(path, dest)
+        check = "" if score is None else f", check {score:.1f} dB"
+        print(f"{dest}  ({W}x{H}, {os.path.getsize(dest) // 1024} KiB, {time.time() - t0:.0f}s{check})")
+        if score is not None and score < 20:
+            print(f"WARNING {dest}: does not match its source ({score:.1f} dB, a good upscale is ~30). "
+                  f"Look at it before use.", file=sys.stderr)
+            failed += 1
+        if a.send:
+            hb = hermes_bin()
+            if not hb:
+                print("warning: hermes CLI not found; not sent", file=sys.stderr)
+                continue
+            try:
+                from PIL import Image
+                prev = os.path.splitext(dest)[0] + ".tg.jpg"
+                im = Image.open(dest).convert("RGB")
+                im.thumbnail((1600, 1600))
+                im.save(prev, "JPEG", quality=90)
+            except Exception:  # noqa: BLE001
+                prev = dest
+            subprocess.run([hb, "send", "-t", "telegram", f"MEDIA:{prev}\n4K upscale {W}x{H}: {os.path.basename(path)}"],
+                           capture_output=True, check=False)
+    return failed, oom
+
+
+if __name__ == "__main__":
+    main()
