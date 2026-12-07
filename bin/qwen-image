@@ -1,0 +1,644 @@
+#!/usr/bin/env python3
+"""Generate a still image on GPU-HOST (Qwen-Image 2.1) from anywhere on the fleet.
+
+SYNCHRONOUS: a 1 MP image takes ~36 s, so this blocks, saves the PNG, and
+prints the path.
+
+SAME PERSON across images (UGC, 2026-10-01): there is no separate Edit model for 2.1, the one
+checkpoint edits. Make a hero portrait, then `--image hero.png --free-size --aspect 9:16
+"the same woman from <image1>, identical face ... <new scene>"`. Identity holds; the reference's
+expression tends to carry over, so make a few heroes with different expressions. ~2 min per edit.
+
+Card since 2026-09-30: RX 7900 XTX, 24 GB, shared with the fleet LLM. 1 MP measured 69 s there.
+Measured on the old R9700 (32.6 GB), 2026-09-21:
+  * 1 MP / 25 steps: 36 s. Q6_K measured 36.65 s against Q4_K_M's 36.14 s,
+    i.e. the better quant is FREE -- hence q6 is the default.
+  * 4.2 MP / 50 steps / bf16 encoder: 11 min. Attention is quadratic in
+    tokens, so "max quality" is ~18x the default, not 2x. See --max.
+  * Peak ~17 GB of 32 GB even with the bf16 encoder. No size cliff.
+  * Text inside the image renders accurately -- this model's party trick.
+
+--turbo (2026-09-24): Viggle's 6-step DMD LoRA (v0.2.1, rank 128) on the same Q6_K base,
+sampled on its own sigma schedule with no CFG. Measured 1 MP: 17 s against 51 s for the
+25-step default, same composition, and it spelled a sign correctly that the default garbled.
+Needs viggle_turbo.py in GPU-HOST's ComfyUI custom_nodes and the LoRA in models/loras.
+Licence: Qwen research, NON-COMMERCIAL.
+
+--4k (2026-09-29): hands each result to `image-upscale` (SeedVR2 3B on GPU-HOST, shared mode, the
+LLM stays up), which writes <name>-4k.png next to the 1 MP PNG. ~26 s warm per image.
+image-upscale runs on GPU-HOST card B, or card C when it answers, and never touches the fleet LLM
+on card A (see its docstring).
+
+Since 2026-09-21 llama-server and ComfyUI are CO-RESIDENT on the card, so the
+LLM being up no longer blocks images. If ComfyUI is down this exits with a clear
+message rather than a raw socket error. (The old exclusive `gpu-use comfy` mode
+was removed 2026-09-22 with the LTX video stack.)
+
+Canonical copy: pve:/root/fleet-standard/images/bin/qwen-image. Deploy from there; do not
+copy one box's installed file onto another (that is how edit mode was lost once).
+"""
+import argparse, json, math, os, shutil, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+
+# Per-box defaults (2026-11-15): KEY=VALUE lines in /etc/default/qwen-image, read on EVERY run, so a
+# Hermes gateway that started earlier picks up a change without a restart. The environment wins.
+# Keys: QWEN_IMAGE_ENGINE=qwen|moss, QWEN_IMAGE_FAST=1 (turbo for qwen, the 8-step DMD LoRA for moss),
+# QWEN_IMAGE_LORA, QWEN_IMAGE_LORA_STRENGTH, QWEN_IMAGE_MOSS_LORA_STRENGTH.
+try:
+    for _line in open("/etc/default/qwen-image"):
+        _k, _sep, _v = _line.strip().partition("=")
+        if _sep and not _k.startswith("#") and _k.startswith("QWEN_IMAGE_"):
+            os.environ.setdefault(_k.strip(), _v.strip().strip("'\""))
+except FileNotFoundError:
+    pass
+
+# ComfyUI on card B (:8190) and card C (:8192) load the same model tree, so each run goes to
+# whichever answers with the shorter queue. Card C runs ComfyUI only in burst mode (`gpu ctl burst
+# on`; normally it is the tools card), so most runs land on B. Card A is LLM only and is
+# never used (2026-10-17). QWEN_IMAGE_HOST pins one instance.
+HOSTS    = [h for h in os.environ.get("QWEN_IMAGE_HOSTS",
+                                      "192.0.2.10:8190,192.0.2.10:8192").split(",") if h]
+HOST     = os.environ.get("QWEN_IMAGE_HOST", HOSTS[0])
+LLM_HOST = os.environ.get("QWEN_IMAGE_LLM_HOST", "192.0.2.10:8080")
+OUT      = os.environ.get("QWEN_IMAGE_OUTDIR", "/root/qwen-image-out")
+# QWEN_IMAGE_PRIVATE=1 (per box, the operator 2026-10-11): ComfyUI on GPU-HOST is open to the LAN and keeps
+# every job's prompt in /history. Private jobs get random input/output names (prv_*, prv/) and
+# their history entry is deleted as soon as the image is fetched; comfy-remote-clean on GPU-HOST
+# deletes the files. A job is still visible in /queue while it renders.
+PRIVATE  = os.environ.get("QWEN_IMAGE_PRIVATE", "").strip().lower() in ("1", "true", "yes", "on")
+
+# q8 is deliberately absent. The Q8_0 build in this repo quantized the 1-D
+# norm tensors too (norm_q is Q8_0, type 8, where q4/q6 correctly keep BF16,
+# type 30). 128 elements of Q8_0 = 4 blocks x 34 bytes, so the loader hands
+# back 136 where the model wants 128 and load fails. Verified 2026-09-21.
+# q4 was removed from GPU-HOST on 2026-10-07: measured the same 36 s as q6, so it
+# was never worth the lower quality.
+MODELS   = {"q6": "qwen-image-2.1-Q6_K.gguf"}
+ENCODERS = {"int8": "qwen3vl_8b_int8_convrot.safetensors", "bf16": "qwen3vl_8b_bf16.safetensors"}
+VAE      = "qwen_image_2.1_vae_bf16.safetensors"
+
+# Viggle turbo (2026-09-24). The r128 cut sits at the r256 adapter's own noise floor
+# (LPIPS 0.024) and measured the same speed, so there is no reason to ship r256.
+TURBO_LORA = "Qwen-Image-2.1-viggle-turbo-v0.2.1-6step-lora-r128.safetensors"
+# Raw sigma nodes from the model card. Only the high-noise end may change: the student
+# was trained to land on 0.75 / 0.5 / 0.25, and moving those softens every image.
+# BFS head swap (2026-10-06): Alissonerdx/BFS-Best-Face-Swap, Qwen-Image 2.1 head LoRA v1.1
+# (the author's recommended cut). Two-image edit: <image1> = base frame (body, pose, light,
+# scene), <image2> = head reference. Strength 1.0 and this prompt are the author's workflow.
+BFS_LORA = "bfs_head_v1.1_qwen_2.1.safetensors"
+BFS_PROMPT = ("head_swap: start with <image1> as the base image, keeping its lighting, environment, "
+              "and background. remove the head from <image1> completely and replace it with the head "
+              "from <image2>, strictly preserving the hair, eye color, nose structure from <image2>. "
+              "copy the direction of the eye, head rotation, micro expressions from <image1>, high "
+              "quality, sharp details, 4k")
+# Default style LoRA (2026-11-15, the operator: "set the ChatR uncensored LoRA as default on qwen"). ChatR Labs
+# Uncensored Omni v0.1, a rank-128 adapter on Qwen-Image 2.1 trained on ~1M images. ChatR ship it merged
+# into the base at strength 1.0, so the stock (merging) loader at 1.0 reproduces their release. It sits
+# right after the UNet loader, so text-to-image, --turbo, --image edits and --head-swap all inherit it.
+# QWEN_IMAGE_LORA="" or --no-lora turns it off; QWEN_IMAGE_LORA_STRENGTH changes the strength.
+# Untested with the Viggle turbo LoRA stacked on top (the operator asked for both on the same day).
+DEFAULT_LORA = os.environ.get("QWEN_IMAGE_LORA", "chatrlabs-omni-lora-v0.1-bf16.safetensors").strip()
+DEFAULT_LORA_STRENGTH = float(os.environ.get("QWEN_IMAGE_LORA_STRENGTH", "1.0"))
+# MOSS-Image engine (2026-11-15, the operator: "load that into card A instead", "turn on turbo/fast mode",
+# "wire it up to VM-EXP"). The 2026-10-23 workflows (comfyui user-c moss-uncensored[-8step]-api.json):
+# MOSS-Image SFT 5B int8 + axiomofmind uncensored LoRA (trigger moss_xvstyle first, strength 0.7); fast =
+# lodestones 8-step DMD LoRA, 8 steps, cfg 1. Text-to-image only: --image / --head-swap use qwen.
+ENGINE_DEFAULT = os.environ.get("QWEN_IMAGE_ENGINE", "qwen").strip().lower() or "qwen"
+FAST_DEFAULT = os.environ.get("QWEN_IMAGE_FAST", "").strip().lower() in ("1", "true", "yes", "on")
+MOSS_UNET = "moss_image_sft_int8_convrot.safetensors"
+MOSS_CLIP = "qwen3.5_9b_int8_convrot.safetensors"
+MOSS_VAE = "flux2-vae_small.safetensors"
+MOSS_UNCENSORED = "moss_image_uncensored.safetensors"
+MOSS_DMD = "moss_image_sft_8step_dmd.safetensors"
+MOSS_TRIGGER = "moss_xvstyle"
+MOSS_NEG = "worst quality, bad anatomy, watermark, jpeg artifact"
+MOSS_LORA_STRENGTH = float(os.environ.get("QWEN_IMAGE_MOSS_LORA_STRENGTH", "0.7"))
+TURBO_NODES = {5: "1.0, 0.875, 0.75, 0.5, 0.25",
+               6: "1.0, 0.9375, 0.875, 0.75, 0.5, 0.25",
+               7: "1.0, 0.9583, 0.9167, 0.875, 0.75, 0.5, 0.25"}
+
+# The official Comfy-Org graph is CFG-free. Raising cfg fights the model.
+CFG_DEFAULT = 1.0
+ASPECTS = {"1:1": 1/1, "16:9": 16/9, "9:16": 9/16, "4:3": 4/3,
+           "3:4": 3/4, "3:2": 3/2, "2:3": 2/3, "21:9": 21/9}
+
+
+def api(path, data=None, timeout=30):
+    req = urllib.request.Request(
+        f"http://{HOST}{path}",
+        data=json.dumps(data).encode() if data else None,
+        headers={"Content-Type": "application/json"} if data else {})
+    return json.load(urllib.request.urlopen(req, timeout=timeout))
+
+
+def pick_host():
+    """Least-loaded reachable ComfyUI. Ties (both idle, e.g. two runs started together)
+    alternate through a counter under flock, so parallel runs on one box land on both cards."""
+    global HOST
+    if "QWEN_IMAGE_HOST" in os.environ or len(HOSTS) < 2:
+        return
+    load = {}
+    for h in HOSTS:
+        try:
+            q = json.load(urllib.request.urlopen(f"http://{h}/queue", timeout=4))
+            load[h] = len(q.get("queue_running", [])) + len(q.get("queue_pending", []))
+        except Exception:
+            pass
+    if not load:
+        return  # preflight reports the outage against HOSTS[0]
+    best = min(load.values())
+    tied = [h for h in HOSTS if load.get(h) == best]
+    n = 0
+    try:
+        import fcntl
+        with open("/tmp/qwen-image-rr", "a+") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            fh.seek(0)
+            n = int(fh.read().strip() or 0)
+            fh.seek(0); fh.truncate(); fh.write(str(n + 1))
+    except Exception:
+        n = os.getpid()
+    HOST = tied[n % len(tied)]
+    print(f"ComfyUI: {HOST} (queues {load})", file=sys.stderr)
+
+
+def preflight(turbo=False, head_swap=False, lora="", engine="qwen"):
+    """Fail with the actionable message, not ConnectionRefusedError."""
+    try:
+        api("/system_stats", timeout=8)
+        up = True
+    except Exception:
+        up = False
+    if up and engine == "moss":
+        unets = api("/object_info/UNETLoader", timeout=15).get("UNETLoader", {}).get("input", {}).get(
+            "required", {}).get("unet_name", [[]])[0]
+        loras = api("/object_info/LoraLoaderModelOnly", timeout=15).get("LoraLoaderModelOnly", {}).get(
+            "input", {}).get("required", {}).get("lora_name", [[]])[0]
+        missing = [f for f in [MOSS_UNET] if f not in unets] + \
+                  [f for f in [MOSS_UNCENSORED] + ([MOSS_DMD] if turbo else []) if f not in loras]
+        if missing:
+            sys.exit(f"error: MOSS files missing on GPU-HOST's ComfyUI ({HOST}): {', '.join(missing)}.\n"
+                     "  Pass --engine qwen to use Qwen-Image instead.")
+        return
+    if up:
+        if head_swap:
+            info = api("/object_info/LoraLoaderModelOnly", timeout=15)
+            names = info.get("LoraLoaderModelOnly", {}).get("input", {}).get("required", {}).get("lora_name", [[]])[0]
+            if BFS_LORA not in names:
+                sys.exit(f"error: --head-swap needs {BFS_LORA} in GPU-HOST's ComfyUI models/loras.")
+        if lora:
+            info = api("/object_info/LoraLoaderModelOnly", timeout=15)
+            names = info.get("LoraLoaderModelOnly", {}).get("input", {}).get("required", {}).get("lora_name", [[]])[0]
+            if lora not in names:
+                sys.exit(f"error: the default LoRA {lora} is not in GPU-HOST's ComfyUI models/loras.\n"
+                         "  Pass --no-lora (or set QWEN_IMAGE_LORA=\"\") to render without it.")
+        if turbo:
+            info = api("/object_info/ViggleTurboLora", timeout=15)
+            loras = info.get("ViggleTurboLora", {}).get("input", {}).get("required", {}).get("lora_name", [[]])[0]
+            if TURBO_LORA not in loras:
+                sys.exit("error: --turbo needs the Viggle node and LoRA on GPU-HOST's ComfyUI, and they are\n"
+                         "  missing (see /root/t7/comfyui/dl-viggle-turbo on GPU-HOST). Drop --turbo.")
+        return
+    llm_up = False
+    try:
+        urllib.request.urlopen(f"http://{LLM_HOST}/health", timeout=5)
+        llm_up = True
+    except Exception:
+        pass
+    if llm_up:
+        sys.exit(f"error: ComfyUI on GPU-HOST at {HOST} is down (the LLM on :8080 is up). Card B (:8190)\n"
+                 "  should always run it, so this is an outage: `gpu health`. Card C (:8192) runs it\n"
+                 "  only in burst mode (`gpu ctl burst on`). Card A is LLM only and is not used.")
+    sys.exit(f"error: cannot reach ComfyUI on GPU-HOST at {HOST}, and its LLM endpoint is down too.\n"
+             f"  Check that GPU-HOST (inference) is up.")
+
+
+def hermes_bin():
+    """Find the hermes CLI. It is NOT on the agent PATH on every box:
+    VM-B has /usr/local/bin/hermes; VM-EXP has /root/.local/bin/hermes and the venv one.
+    NOT /usr/local/lib/hermes-agent/hermes: that launcher runs on system python and dies
+    with "No module named 'dotenv'" (verified on VM-EXP 2026-09-21)."""
+    for cand in ("hermes", "/usr/local/bin/hermes", "/root/.local/bin/hermes",
+                 "/usr/local/lib/hermes-agent/venv/bin/hermes"):
+        if "/" not in cand:
+            found = shutil.which(cand)
+            if found:
+                return found
+        elif os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def send_copy(path):
+    """A <=1600px JPEG next to the PNG for Telegram; the PNG itself if PIL is missing."""
+    try:
+        from PIL import Image
+    except ImportError:
+        return path
+    try:
+        dest = os.path.splitext(path)[0] + ".tg.jpg"
+        im = Image.open(path).convert("RGB")
+        im.thumbnail((1600, 1600))
+        im.save(dest, "JPEG", quality=90)
+        return dest
+    except Exception:  # noqa: BLE001
+        return path
+
+
+def dimensions(a):
+    if a.width and a.height:
+        w, h = a.width, a.height
+    else:
+        ar = ASPECTS[a.aspect]
+        px = a.megapixels * 1_000_000
+        w, h = math.sqrt(px * ar), math.sqrt(px / ar)
+    # VAE downscales 8x and the DiT patches 2x, so 16 is the real grid.
+    w, h = max(256, int(round(w / 16)) * 16), max(256, int(round(h / 16)) * 16)
+    return w, h
+
+
+def upload(path):
+    """POST a local image to ComfyUI's input folder; returns the name LoadImage wants."""
+    boundary = "----qwenimage" + os.urandom(8).hex()
+    fname = os.path.basename(path)
+    if PRIVATE:
+        fname = "prv_" + os.urandom(12).hex() + os.path.splitext(fname)[1].lower()
+    with open(path, "rb") as f:
+        payload = f.read()
+    body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; "
+            f"filename=\"{fname}\"\r\nContent-Type: application/octet-stream\r\n\r\n").encode() \
+        + payload + (f"\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"overwrite\"\r\n\r\n"
+                     f"true\r\n--{boundary}--\r\n").encode()
+    req = urllib.request.Request(f"http://{HOST}/upload/image", data=body,
+                                 headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    r = json.load(urllib.request.urlopen(req, timeout=60))
+    return f"{r['subfolder']}/{r['name']}" if r.get("subfolder") else r["name"]
+
+
+def build_moss(a, w, h, seed):
+    prompt = a.prompt if a.prompt.lstrip().lower().startswith(MOSS_TRIGGER) else f"{MOSS_TRIGGER}, {a.prompt}"
+    g = {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": MOSS_UNET, "weight_dtype": "default"}},
+        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": MOSS_CLIP, "type": "moss_image", "device": "default"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": MOSS_VAE}},
+        "4": {"class_type": "LoraLoaderModelOnly", "inputs": {
+            "model": ["1", 0], "lora_name": MOSS_UNCENSORED, "strength_model": MOSS_LORA_STRENGTH}},
+        "6": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": prompt}},
+        "7": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": a.negative or MOSS_NEG}},
+        "8": {"class_type": "EmptyFlux2LatentImage", "inputs": {"width": w, "height": h, "batch_size": a.batch}},
+        "9": {"class_type": "KSampler", "inputs": {
+            "model": ["4", 0], "positive": ["6", 0], "negative": ["7", 0], "latent_image": ["8", 0],
+            "seed": seed, "steps": a.steps, "cfg": a.cfg, "sampler_name": "er_sde", "scheduler": "simple",
+            "denoise": 1.0}},
+        "10": {"class_type": "VAEDecode", "inputs": {"samples": ["9", 0], "vae": ["3", 0]}},
+        "11": {"class_type": "SaveImage", "inputs": {
+            "images": ["10", 0],
+            "filename_prefix": ("prv/" + os.urandom(12).hex()) if PRIVATE else (a.name or "moss_image")}},
+    }
+    if a.turbo:
+        g["5"] = {"class_type": "LoraLoaderModelOnly", "inputs": {
+            "model": ["4", 0], "lora_name": MOSS_DMD, "strength_model": 1.0}}
+        g["9"]["inputs"]["model"] = ["5", 0]
+    return g
+
+
+def build(a, w, h, seed, refs=()):
+    if a.engine == "moss":
+        return build_moss(a, w, h, seed)
+    g = build_graph(a, w, h, seed, refs)
+    if a.lora:
+        # Splice the default LoRA between the UNet loader ("1") and every node that took its model.
+        for node in g.values():
+            for k, v in node["inputs"].items():
+                if v == ["1", 0]:
+                    node["inputs"][k] = ["30", 0]
+        g["30"] = {"class_type": "LoraLoaderModelOnly", "inputs": {
+            "model": ["1", 0], "lora_name": a.lora, "strength_model": a.lora_strength}}
+    return g
+
+
+def build_graph(a, w, h, seed, refs=()):
+    g = build_t2i(a, w, h, seed)
+    if not refs:
+        return g
+    # EDIT / REFERENCE MODE (2026-09-21), from Comfy-Org's image_qwen_image_2_1_image_edit
+    # template. Same UNet, encoder and VAE as text-to-image -- nothing extra to load.
+    # Reference images go into the encoder's autogrow input as images.image_N and need the
+    # VAE, because they are spliced into the sequence as VAE latents. The encoder's third
+    # output is a latent sized from the first reference; the template samples on that (its
+    # switch defaults to it), so the output keeps the reference's framing and aspect.
+    enc = g["4"]["inputs"]
+    enc["vae"] = ["3", 0]
+    enc["resolution"] = a.ref_resolution
+    for i, name in enumerate(refs, 1):
+        nid = str(100 + i)
+        g[nid] = {"class_type": "LoadImage", "inputs": {"image": name}}
+        enc[f"images.image_{i}"] = [nid, 0]
+    if a.head_swap:
+        g["20"] = {"class_type": "LoraLoaderModelOnly", "inputs": {
+            "model": ["1", 0], "lora_name": BFS_LORA, "strength_model": 1.0}}
+        g["10" if a.turbo else "6"]["inputs"]["model"] = ["20", 0]
+    if not a.free_size:
+        g["6"]["inputs"]["latent_image"] = ["4", 2]
+        if a.turbo:  # the sigma shift is sized from the latent actually sampled
+            g["14"]["inputs"]["latent"] = ["4", 2]
+        del g["5"]
+    return g
+
+
+def build_t2i(a, w, h, seed):
+    g = build_base(a, w, h, seed)
+    if a.turbo:
+        # From Viggle's own t2i workflow: unmerged LoRA (ComfyUI's stock loader merges it
+        # into the weights, which loses ~30% of the update), BasicGuider = no CFG and no
+        # negative, euler on the shipped sigma nodes instead of a KSampler scheduler.
+        g.update({
+            "10": {"class_type": "ViggleTurboLora", "inputs": {
+                "model": ["1", 0], "lora_name": TURBO_LORA, "strength": 1.0}},
+            "11": {"class_type": "BasicGuider", "inputs": {"model": ["10", 0], "conditioning": ["4", 0]}},
+            "12": {"class_type": "RandomNoise", "inputs": {"noise_seed": seed}},
+            "13": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
+            "14": {"class_type": "ViggleTurboSigmas", "inputs": {
+                "latent": ["5", 0], "nodes": TURBO_NODES[a.steps]}},
+            "6": {"class_type": "SamplerCustomAdvanced", "inputs": {
+                "noise": ["12", 0], "guider": ["11", 0], "sampler": ["13", 0],
+                "sigmas": ["14", 0], "latent_image": ["5", 0]}},
+        })
+    return g
+
+
+def build_base(a, w, h, seed):
+    return {
+        "1": {"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": MODELS[a.model]}},
+        "2": {"class_type": "CLIPLoader", "inputs": {
+            "clip_name": ENCODERS[a.encoder], "type": "qwen_image", "device": "default"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": VAE}},
+        # NOT CLIPTextEncode: this node takes both prompts and returns
+        # (positive, negative, latent).
+        "4": {"class_type": "TextEncodeQwenImage21", "inputs": {
+            "clip": ["2", 0], "prompt": a.prompt,
+            "negative_prompt": a.negative, "resolution": 1024}},
+        "5": {"class_type": "EmptyLatentImage", "inputs": {
+            "width": w, "height": h, "batch_size": a.batch}},
+        "6": {"class_type": "KSampler", "inputs": {
+            "model": ["1", 0], "positive": ["4", 0], "negative": ["4", 1],
+            "latent_image": ["5", 0], "seed": seed, "steps": a.steps, "cfg": a.cfg,
+            "sampler_name": a.sampler, "scheduler": a.scheduler, "denoise": 1.0}},
+        # TILED decode (2026-10-01). On the 24 GB 7900 XTX with qwen3.8 resident, ComfyUI has
+        # ~9 GB to work in: sampling streams through it, but a whole-frame VAEDecode wanted
+        # another 1.4 GB and OOMed every render. Tiles of 512 decode the same image.
+        "7": {"class_type": "VAEDecodeTiled", "inputs": {
+            "samples": ["6", 0], "vae": ["3", 0], "tile_size": 512, "overlap": 64,
+            "temporal_size": 64, "temporal_overlap": 8}},
+        "8": {"class_type": "SaveImage", "inputs": {
+            "images": ["7", 0], "filename_prefix": ("prv/" + os.urandom(12).hex()) if PRIVATE else (a.name or "qwen_image")}},
+    }
+
+
+def fetch(img, dest):
+    q = urllib.parse.urlencode({"filename": img["filename"],
+                                "subfolder": img.get("subfolder", ""),
+                                "type": img.get("type", "output")})
+    with urllib.request.urlopen(f"http://{HOST}/view?{q}", timeout=300) as r, open(dest, "wb") as f:
+        f.write(r.read())
+    return dest
+
+
+def main():
+    p = argparse.ArgumentParser(
+        description="Generate an image with Qwen-Image 2.1 on GPU-HOST (card B, or card C in burst mode).",
+        epilog="Renders in about 50 s at 1 MP, or about 17 s with --turbo. Good at legible text inside the image.")
+    p.add_argument("prompt", nargs="?", default="",
+                   help="required, except with --head-swap (then the BFS prompt is the default)")
+    p.add_argument("--negative", default="", help="things to avoid (default: none). IGNORED at cfg 1: pair with --cfg 4")
+    p.add_argument("--aspect", choices=sorted(ASPECTS), default="1:1")
+    p.add_argument("--megapixels", type=float, default=1.0,
+                   help="1 = ~1024x1024 (default). 2-4 works; the model is native 2K")
+    p.add_argument("--width", type=int, help="overrides --aspect/--megapixels")
+    p.add_argument("--height", type=int, help="overrides --aspect/--megapixels")
+    p.add_argument("--steps", type=int, default=None,
+                   help="default 25; with --turbo 6 (5 or 7 also allowed)")
+    p.add_argument("--cfg", type=float, default=CFG_DEFAULT,
+                   help="LEAVE AT 1. The official graph is CFG-free")
+    p.add_argument("--seed", type=int, default=0, help="0 = random")
+    p.add_argument("--batch", type=int, default=1, help="images per run")
+    p.add_argument("--model", choices=sorted(MODELS) + ["q4", "q8"], default="q6",
+                   help="q6 (the only quant installed; q4 and q8 were removed)")
+    p.add_argument("--encoder", choices=sorted(ENCODERS), default="int8")
+    p.add_argument("--sampler", default="euler")
+    p.add_argument("--scheduler", default="simple")
+    p.add_argument("--name", help="output filename prefix")
+    p.add_argument("--image", action="append", default=[], metavar="PATH",
+                   help="reference image (repeat up to 16). Turns this into an EDIT: describe the "
+                        "change in the prompt and refer to them as <image1>, <image2>...")
+    p.add_argument("--ref-resolution", type=int, default=None,
+                   help="edit mode: references are resized to about this many px per side "
+                        "(default 1024; 1536 with --head-swap; 0 = keep each reference's own size)")
+    p.add_argument("--head-swap", metavar="REF",
+                   help="BFS head-swap LoRA: put the head from REF onto the person in the one --image "
+                        "(that frame keeps its body, pose, light and scene). The prompt defaults to "
+                        "the LoRA's own; only override it if you know why")
+    p.add_argument("--free-size", action="store_true",
+                   help="edit mode: use --aspect/--width/--height instead of the reference's size")
+    p.add_argument("--send", action="store_true", help="push the finished image to Telegram")
+    p.add_argument("--caption", default=os.environ.get("QWEN_IMAGE_CAPTION"),
+                   help="first line of the Telegram message, e.g. 'Image 3 of 20 (v03)'. Batches "
+                        "should always set it. Default: env QWEN_IMAGE_CAPTION, else --name")
+    p.add_argument("--timeout", type=int, default=1800, help="seconds to wait (default 1800)")
+    p.add_argument("--lora", default=DEFAULT_LORA,
+                   help=f"style LoRA applied by default (default: {DEFAULT_LORA or 'none'}; env QWEN_IMAGE_LORA)")
+    p.add_argument("--lora-strength", type=float, default=DEFAULT_LORA_STRENGTH, dest="lora_strength")
+    p.add_argument("--no-lora", dest="lora", action="store_const", const="",
+                   help="render without the default LoRA")
+    p.add_argument("--engine", choices=["qwen", "moss"], default=ENGINE_DEFAULT,
+                   help=f"qwen = Qwen-Image 2.1; moss = MOSS-Image 5B + uncensored LoRA, text-to-image only "
+                        f"(default {ENGINE_DEFAULT}; QWEN_IMAGE_ENGINE or /etc/default/qwen-image)")
+    p.add_argument("--no-fast", dest="no_fast", action="store_true",
+                   help="ignore QWEN_IMAGE_FAST=1 for this run (full steps)")
+    p.add_argument("--turbo", action="store_true",
+                   help="Viggle 6-step LoRA: ~17 s instead of ~50 s at 1 MP, same look. "
+                        "NON-COMMERCIAL licence; weaker on complex multi-image edits")
+    p.add_argument("--4k", dest="four_k", action="store_true",
+                   help="also write a 3840x2160-class <name>-4k.png via `image-upscale` (SeedVR2 on "
+                        "GPU-HOST card B or C, ~30 s more per image; the fleet LLM keeps running)")
+    p.add_argument("--max", action="store_true",
+                   help="absolute ceiling: 2K-native 4.2 MP, 50 steps, q6, bf16 encoder. "
+                        "Takes ~11 MINUTES, not 36 s -- tell the user before you start")
+    a = p.parse_args()
+
+    if a.head_swap:
+        if len(a.image) != 1:
+            sys.exit("error: --head-swap takes exactly one --image (the base frame); REF is the head")
+        a.image.append(a.head_swap)
+        a.prompt = a.prompt or BFS_PROMPT
+    if not a.prompt:
+        p.error("the prompt is required")
+    if a.ref_resolution is None:
+        a.ref_resolution = 1536 if a.head_swap else 1024
+
+    if FAST_DEFAULT and not a.no_fast and not a.max and a.cfg == CFG_DEFAULT and not a.negative:
+        a.turbo = True
+    if a.engine == "moss" and a.image:
+        print("note: MOSS is text-to-image only; this edit runs on Qwen-Image.", file=sys.stderr)
+        a.engine = "qwen"
+    if a.engine == "moss":
+        a.lora = ""  # the ChatR LoRA belongs to Qwen-Image
+        if a.turbo:
+            a.steps, a.cfg = 8, 1.0
+        else:
+            a.steps = a.steps or 25
+            a.cfg = a.cfg if a.cfg != CFG_DEFAULT else 2.5
+
+    if a.max and a.engine == "qwen":
+        # Only raise what the user did not set explicitly.
+        if a.megapixels == 1.0:
+            a.megapixels = 4.2
+        if a.steps is None and not a.turbo:
+            a.steps = 50
+        a.model, a.encoder = "q6", "bf16"
+
+    if a.turbo and a.engine == "qwen":
+        a.steps = a.steps or 6
+        if a.steps not in TURBO_NODES:
+            sys.exit(f"error: --turbo runs 5, 6 or 7 steps (the LoRA's trained schedule), not {a.steps}")
+        if a.cfg != CFG_DEFAULT or a.negative:
+            sys.exit("error: --turbo has no CFG, so --cfg and --negative cannot apply. Drop them\n"
+                     "  or drop --turbo.")
+    a.steps = a.steps or 25
+
+    if a.model == "q4":
+        sys.exit("error: the q4 quant was removed from GPU-HOST on 2026-10-07 (same speed as q6).\n"
+                 "  Use --model q6.")
+
+    if a.model == "q8":
+        sys.exit("error: the Q8_0 build of this model is broken upstream -- it quantized the\n"
+                 "  1-D norm tensors, so it fails to load with a 136-vs-128 shape mismatch.\n"
+                 "  Use --model q6 for the highest working quality.")
+
+    if a.engine == "moss":
+        pass  # MOSS runs cfg 2.5 with its negative prompt, or cfg 1 in fast mode by design
+    elif a.negative and a.cfg == 1:
+        # Measured 2026-09-23: same seed with and without --negative at cfg 1 gave
+        # pixel-identical images (PSNR inf). The sampler skips the negative branch at cfg 1.
+        print("warning: --negative has NO effect at cfg 1 (measured: identical pixels).\n"
+              "  Pass --cfg 4 to apply it (what the first fleet film used for its stills),\n"
+              "  or write the constraint into the prompt as a property of the object.", file=sys.stderr)
+    elif a.cfg != CFG_DEFAULT:
+        print(f"warning: cfg={a.cfg}. This model is distilled CFG-free; anything but 1 "
+              f"usually degrades the image unless you need --negative applied.", file=sys.stderr)
+
+    # 2026-11-20 (the operator: "do all 3 fixes"): image jobs queue through gpu-sched like video jobs, so
+    # its RAM budget sees them. A still sent straight to card B's ComfyUI ran pve out of memory on
+    # 20 Nov 10:43. `gpu job image` books RAM, waits for the card, sets QWEN_IMAGE_HOST and
+    # GPU_TICKET, then runs this same command again. Boxes without the gpu client (no
+    # /root/.ssh/id_gpuuse) and QWEN_IMAGE_NO_SCHED=1 keep the direct path.
+    if (not os.environ.get("GPU_TICKET") and not os.environ.get("QWEN_IMAGE_NO_SCHED")
+            and "QWEN_IMAGE_HOST" not in os.environ
+            and shutil.which("gpu") and os.path.exists("/root/.ssh/id_gpuuse")):
+        cmd = ["gpu", "job", "image", "--note", "qwen-image", "--",
+               sys.executable or "python3", os.path.abspath(sys.argv[0])] + sys.argv[1:]
+        sys.exit(subprocess.call(cmd))
+
+    pick_host()
+    preflight(a.turbo, bool(a.head_swap), a.lora, a.engine)
+
+    w, h = dimensions(a)
+    seed = a.seed or int.from_bytes(os.urandom(4), "big")
+    os.makedirs(OUT, exist_ok=True)
+
+    if len(a.image) > 16:
+        sys.exit("error: at most 16 reference images")
+    refs = []
+    for path in a.image:
+        if not os.path.isfile(path):
+            sys.exit(f"error: reference image not found: {path}")
+        try:
+            refs.append(upload(path))
+        except Exception as e:  # noqa: BLE001
+            sys.exit(f"error: could not upload {path} to ComfyUI: {e}")
+
+    t0 = time.time()
+    try:
+        r = api("/prompt", {"prompt": build(a, w, h, seed, refs), "client_id": f"qwen-image-{os.getpid()}"})
+    except urllib.error.HTTPError as e:
+        sys.exit(f"error: ComfyUI rejected the job:\n{e.read().decode()[:1200]}")
+    pid = r["prompt_id"]
+    if r.get("node_errors"):
+        sys.exit(f"error: node errors: {json.dumps(r['node_errors'])[:800]}")
+
+    size = f"{w}x{h}" if not refs or a.free_size else f"ref-sized, {len(refs)} ref(s)"
+    model_desc = (f"{MOSS_UNET} + uncensored LoRA@{MOSS_LORA_STRENGTH:g}" if a.engine == "moss"
+                  else f"{MODELS[a.model]} + {a.encoder}")
+    print(f"submitted {pid[:8]}  {size}  {a.steps} steps  seed={seed}  "
+          f"{model_desc}{'  TURBO' if a.turbo else ''}"
+          f"{'  HEAD-SWAP' if a.head_swap else ''}"
+          f"{f'  LORA {a.lora}@{a.lora_strength:g}' if a.lora else ''}")
+    sys.stdout.flush()
+
+    deadline = time.time() + a.timeout
+    while time.time() < deadline:
+        try:
+            entry = api(f"/history/{pid}", timeout=20).get(pid)
+        except Exception:
+            time.sleep(3)
+            continue
+        if not entry:
+            time.sleep(3)
+            continue
+        st = entry.get("status", {})
+        if st.get("status_str") == "error":
+            msgs = [m for m in st.get("messages", []) if "error" in str(m).lower()]
+            sys.exit(f"error: render failed: {json.dumps(msgs or st)[:1000]}")
+        saved = []
+        for out in entry.get("outputs", {}).values():
+            for img in out.get("images", []):
+                dest = os.path.join(OUT, img["filename"])
+                saved.append(fetch(img, dest))
+        if PRIVATE:
+            try:
+                api("/history", {"delete": [pid]})
+            except Exception as e:  # noqa: BLE001
+                print(f"warning: could not delete the ComfyUI history entry: {e}", file=sys.stderr)
+        if not saved:
+            sys.exit("error: job completed but produced no image")
+        secs = time.time() - t0
+        for dest in saved:
+            kib = os.path.getsize(dest) // 1024
+            print(f"{dest}  ({kib} KiB, {secs:.0f}s)")
+            if a.send:
+                hb = hermes_bin()
+                if not hb:
+                    print("warning: hermes CLI not found; image saved but NOT sent",
+                          file=sys.stderr)
+                else:
+                    # `hermes send` uses python-telegram-bot's default timeouts, so a raw
+                    # 2-3 MB PNG upload times out now and then and the whole message is lost.
+                    # Send a ~1600px JPEG when PIL is around, retry, and report honestly.
+                    media = send_copy(dest)
+                    head = a.caption or getattr(a, "name", None)
+                    body = (f"MEDIA:{media}\n" + (f"{head}\n" if head else "") + f"{w}x{h}  {a.steps} steps  seed={seed}  "
+                            f"{secs:.0f}s\n\n{a.prompt[:300]}")
+                    for attempt in range(1, 4):
+                        r = subprocess.run([hb, "send", "-t", "telegram", body],
+                                           capture_output=True, text=True, check=False)
+                        if r.returncode == 0:
+                            print("  sent to Telegram")
+                            break
+                        time.sleep(3 * attempt)
+                    else:
+                        err = (r.stderr or r.stdout or "").strip().splitlines()
+                        print(f"  SEND FAILED after 3 tries (exit {r.returncode}): "
+                              f"{err[-1] if err else 'no output'}", file=sys.stderr)
+        if a.four_k:
+            up = shutil.which("image-upscale") or "/usr/local/bin/image-upscale"
+            if not os.access(up, os.X_OK):
+                sys.exit("error: --4k needs `image-upscale` (fleet-standard video module); the "
+                         "1 MP image above is saved")
+            sys.stdout.flush()
+            sys.exit(subprocess.run([up, *saved]).returncode)
+        return
+    sys.exit(f"error: timed out after {a.timeout}s waiting for {pid[:8]}. "
+             f"It may still be queued behind another render -- check http://{HOST}")
+
+
+if __name__ == "__main__":
+    main()

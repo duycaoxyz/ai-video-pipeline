@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""face-check - does a generated image show the right person, and only once?
+
+Sends the reference photos and the candidates to faceid on GPU-HOST (card C, :8195, GPU only,
+in-memory, logs nothing) and compares ArcFace embeddings. Nothing is written to disk.
+
+  face-check --ref me1.jpg --ref me2.jpg render1.png render2.png
+  face-check --ref-dir refs/ out/*.png [--json]
+
+Per candidate: faces found, each face's best cosine against the references, and a verdict:
+  PASS   exactly one face matches (>= --match) and no second face matches (>= --second)
+  HOLD   no face found, the best face is below --match, or a second face also matches
+Cosine is a guide, not proof. Rough ArcFace bands: >= 0.5 same person, 0.35-0.5 unsure,
+< 0.35 someone else. Generated faces of the right person scored 0.58-0.67 on XYZ's 2026-10-06
+job. A human still looks before anything is sent. Source: pve:/root/fleet-standard/gpu/bin/.
+"""
+import argparse, glob, json, os, sys, urllib.request
+
+HOST = os.environ.get("FACEID_URL", "http://192.0.2.10:8195")
+
+
+def faces(path):
+    with open(path, "rb") as f:
+        data = f.read()
+    req = urllib.request.Request(HOST + "/embed", data=data, method="POST",
+                                 headers={"Content-Type": "application/octet-stream"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.load(r).get("faces", [])
+
+
+def dot(a, b):
+    return sum(x * y for x, y in zip(a, b))
+
+
+def main():
+    p = argparse.ArgumentParser(prog="face-check", description=__doc__.split("\n")[0])
+    p.add_argument("--ref", action="append", default=[], help="reference photo (repeat)")
+    p.add_argument("--ref-dir", help="folder of reference photos")
+    p.add_argument("--match", type=float, default=0.5, help="cosine for the right person (0.5)")
+    p.add_argument("--second", type=float, default=0.35,
+                   help="a second face at or above this counts as a copy (0.35)")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("images", nargs="*")
+    a = p.parse_args()
+
+    try:
+        urllib.request.urlopen(HOST + "/health", timeout=5).read()
+    except Exception as e:  # noqa: BLE001
+        sys.exit(f"faceid on GPU-HOST is not reachable ({e}). It runs on card C in tools mode; "
+                 f"burst mode stops it (`gpu ctl burst status`).")
+
+    refs = list(a.ref)
+    if a.ref_dir:
+        refs += sorted(f for e in ("jpg", "jpeg", "png", "webp")
+                       for f in glob.glob(os.path.join(a.ref_dir, f"*.{e}")))
+    if not refs or not a.images:
+        p.error("need at least one reference (--ref/--ref-dir) and one image to check")
+
+    ref_emb = []
+    for r in refs:
+        f = faces(r)
+        if not f:
+            print(f"warning: no face found in reference {r}, skipped", file=sys.stderr)
+            continue
+        ref_emb.append(f[0]["embedding"])  # largest face
+    if not ref_emb:
+        sys.exit("error: no usable face in any reference")
+
+    out, worst = [], 0
+    for img in a.images:
+        fs = faces(img)
+        scores = sorted((max(dot(x["embedding"], e) for e in ref_emb) for x in fs), reverse=True)
+        if not scores:
+            verdict, why = "HOLD", "no face found"
+        elif scores[0] < a.match:
+            verdict, why = "HOLD", f"best face {scores[0]:.2f} < {a.match}"
+        elif len(scores) > 1 and scores[1] >= a.second:
+            verdict, why = "HOLD", f"second face also matches ({scores[1]:.2f}): two copies"
+        else:
+            verdict, why = "PASS", f"one match {scores[0]:.2f}"
+        worst = max(worst, verdict == "HOLD")
+        out.append({"image": img, "faces": len(fs), "scores": [round(s, 3) for s in scores],
+                    "verdict": verdict, "reason": why})
+
+    if a.json:
+        print(json.dumps({"refs_used": len(ref_emb), "results": out}, indent=2))
+    else:
+        print(f"{len(ref_emb)} reference face(s)")
+        for r in out:
+            print(f"{r['verdict']}  {r['image']}  faces={r['faces']}  {r['reason']}")
+    sys.exit(1 if worst else 0)
+
+
+if __name__ == "__main__":
+    main()
