@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint-and-syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify Python CLI syntax
+        run: |
+          python3 -m py_compile bin/face-check bin/image-upscale bin/photo-restore bin/qwen-image
+      - name: Verify Bash CLI syntax
+        run: |
+          bash -n bin/video-beatmap
+      - name: Verify docs exist
+        run: |
+          test -f docs/pipeline-architecture.md
+          test -f docs/beat-synced-editing.md
+          test -f docs/image-composition-rules.md

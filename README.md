@@ -4,11 +4,11 @@ Local 4K launch-film and media pipeline: HyperFrames HTML-to-video rendering, au
 
 ## Sanitized Production CLIs (`bin/`)
 
-- [`bin/video-beatmap`](bin/video-beatmap) — Audio beat-grid and bar-start extractor for frame-accurate cuts.
-- [`bin/qwen-image`](bin/qwen-image) — Local ComfyUI Qwen-Image generator CLI.
-- [`bin/face-check`](bin/face-check) — FaceID likeness verification gate for multi-scene consistency.
-- [`bin/photo-restore`](bin/photo-restore) — Local GPU archival photo restoration and colorisation pipeline.
-- [`bin/image-upscale`](bin/image-upscale) — Local SeedVR2 4K GPU upscaler CLI.
+- [`bin/video-beatmap`](bin/video-beatmap): Audio beat-grid and bar-start extractor for frame-accurate cuts.
+- [`bin/qwen-image`](bin/qwen-image): Local ComfyUI Qwen-Image generator CLI.
+- [`bin/face-check`](bin/face-check): FaceID likeness verification gate for multi-scene consistency.
+- [`bin/photo-restore`](bin/photo-restore): Local GPU archival photo restoration and colorisation pipeline.
+- [`bin/image-upscale`](bin/image-upscale): Local SeedVR2 4K GPU upscaler CLI.
 
 ## Architecture Docs
 
